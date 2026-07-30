@@ -10,6 +10,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -46,6 +48,11 @@ private fun extractTabIdOrNull(query: String): Long? {
     return null
 }
 
+private enum class PhoneScreen(val label: String) {
+    SEARCH("Search"),
+    SAVED("Saved")
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -71,6 +78,8 @@ fun WristChordPhoneApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    var currentScreen by remember { mutableStateOf(PhoneScreen.SEARCH) }
+
     // Restored from a local file on launch — see LocalSavedSongsStore for
     // why this survives an actual uninstall/reinstall (Android's Auto
     // Backup) even though it's just plain local storage, no server involved.
@@ -86,14 +95,23 @@ fun WristChordPhoneApp() {
         savedSongs = withContext(Dispatchers.IO) { LocalSavedSongsStore.load(context) }
     }
 
-    // Preview screen state — set when the user taps a search result.
+    // Preview screen state — set when the user taps a search result, a
+    // direct tab ID/URL, or an existing saved song to edit.
     var previewingItem by remember { mutableStateOf<SearchResultItem?>(null) }
     var previewTab by remember { mutableStateOf<TabResponse?>(null) }
     var previewLoading by remember { mutableStateOf(false) }
     var previewError by remember { mutableStateOf<String?>(null) }
+    // True when the preview was opened from the Saved screen to edit an
+    // already-saved song, rather than from a fresh search result — changes
+    // the Save button to stay enabled (so a new transpose can actually be
+    // applied) and to update the existing entry instead of adding a duplicate.
+    var editingExisting by remember { mutableStateOf(false) }
+    var editingInitialTranspose by remember { mutableStateOf(0) }
 
-    fun openPreview(item: SearchResultItem) {
+    fun openPreview(item: SearchResultItem, isEditingExisting: Boolean = false, initialTranspose: Int = 0) {
         previewingItem = item
+        editingExisting = isEditingExisting
+        editingInitialTranspose = initialTranspose
         previewTab = null
         previewError = null
         previewLoading = true
@@ -145,7 +163,7 @@ fun WristChordPhoneApp() {
             // A direct tab ID or pasted UG URL — skip search entirely and
             // open the preview straight away. Placeholder title/artist are
             // fine here since ChordPreviewScreen displays whatever the
-            // actual fetched TabResponse says, and onSave above already
+            // actual fetched TabResponse says, and onSave below already
             // prefers that over these placeholders too.
             openPreview(SearchResultItem(id = directId, title = "", artist = "", type = "", rating = 0.0, votes = 0))
             return
@@ -174,6 +192,8 @@ fun WristChordPhoneApp() {
             loading = previewLoading,
             error = previewError,
             alreadySaved = savedSongs.any { it.id == currentPreviewItem.id },
+            isEditing = editingExisting,
+            initialTransposeSemitones = editingInitialTranspose,
             onBack = { previewingItem = null },
             onSave = { transposeSemitones ->
                 // Prefer the actually-fetched tab's title/artist over the
@@ -183,24 +203,95 @@ fun WristChordPhoneApp() {
                 val title = previewTab?.title ?: currentPreviewItem.title
                 val artist = previewTab?.artist ?: currentPreviewItem.artist
                 val newSong = SavedSong(currentPreviewItem.id, title, artist, transposeSemitones)
-                syncToWatch(savedSongs + newSong)
+                val updated = if (editingExisting) {
+                    savedSongs.map { if (it.id == currentPreviewItem.id) newSong else it }
+                } else {
+                    savedSongs + newSong
+                }
+                syncToWatch(updated)
             }
         )
         return
     }
 
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = currentScreen == PhoneScreen.SEARCH,
+                    onClick = { currentScreen = PhoneScreen.SEARCH },
+                    icon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                    label = { Text(PhoneScreen.SEARCH.label) }
+                )
+                NavigationBarItem(
+                    selected = currentScreen == PhoneScreen.SAVED,
+                    onClick = { currentScreen = PhoneScreen.SAVED },
+                    icon = { Icon(Icons.Filled.Favorite, contentDescription = null) },
+                    label = { Text(PhoneScreen.SAVED.label) }
+                )
+            }
+        }
+    ) { innerPadding ->
+        Box(modifier = Modifier.padding(innerPadding)) {
+            when (currentScreen) {
+                PhoneScreen.SEARCH -> SearchScreenContent(
+                    query = query,
+                    onQueryChange = { query = it },
+                    onSearch = { runSearch() },
+                    results = results,
+                    loading = loading,
+                    error = error,
+                    savedSongs = savedSongs,
+                    onResultClick = { item -> openPreview(item) },
+                    onQuickSave = { item ->
+                        val newSong = SavedSong(item.id, item.title, item.artist)
+                        syncToWatch(savedSongs + newSong)
+                    }
+                )
+                PhoneScreen.SAVED -> SavedSongsScreenContent(
+                    savedSongs = savedSongs,
+                    syncStatus = syncStatus,
+                    onForceSync = { forceSync() },
+                    onSongClick = { song ->
+                        openPreview(
+                            SearchResultItem(id = song.id, title = song.title, artist = song.artist, type = "", rating = 0.0, votes = 0),
+                            isEditingExisting = true,
+                            initialTranspose = song.transposeSemitones
+                        )
+                    },
+                    onDelete = { song ->
+                        syncToWatch(savedSongs.filterNot { it.id == song.id })
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchScreenContent(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onSearch: () -> Unit,
+    results: List<SearchResultItem>,
+    loading: Boolean,
+    error: String?,
+    savedSongs: List<SavedSong>,
+    onResultClick: (SearchResultItem) -> Unit,
+    onQuickSave: (SearchResultItem) -> Unit
+) {
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Text("WristChord", style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(16.dp))
 
         OutlinedTextField(
             value = query,
-            onValueChange = { query = it },
+            onValueChange = onQueryChange,
             label = { Text("Song, artist, tab ID, or UG URL") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
             trailingIcon = {
-                TextButton(onClick = { runSearch() }) { Text("Search") }
+                TextButton(onClick = onSearch) { Text("Search") }
             }
         )
 
@@ -217,20 +308,17 @@ fun WristChordPhoneApp() {
         if (results.isNotEmpty()) {
             Spacer(Modifier.height(16.dp))
             Text("Results", style = MaterialTheme.typography.titleMedium)
-            LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
+            LazyColumn(modifier = Modifier.weight(1f)) {
                 items(results) { item ->
                     val alreadySaved = savedSongs.any { it.id == item.id }
                     ListItem(
-                        modifier = Modifier.clickable { openPreview(item) },
+                        modifier = Modifier.clickable { onResultClick(item) },
                         headlineContent = { Text(item.title) },
                         supportingContent = { Text("${item.artist} · ${item.votes} reviews") },
                         trailingContent = {
                             TextButton(
                                 enabled = !alreadySaved,
-                                onClick = {
-                                    val newSong = SavedSong(item.id, item.title, item.artist)
-                                    syncToWatch(savedSongs + newSong)
-                                }
+                                onClick = { onQuickSave(item) }
                             ) {
                                 Text(if (alreadySaved) "Saved" else "Save")
                             }
@@ -239,15 +327,25 @@ fun WristChordPhoneApp() {
                 }
             }
         }
+    }
+}
 
-        Spacer(Modifier.height(24.dp))
+@Composable
+private fun SavedSongsScreenContent(
+    savedSongs: List<SavedSong>,
+    syncStatus: String?,
+    onForceSync: () -> Unit,
+    onSongClick: (SavedSong) -> Unit,
+    onDelete: (SavedSong) -> Unit
+) {
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("Saved songs (synced to watch)", style = MaterialTheme.typography.titleMedium)
-            TextButton(onClick = { forceSync() }) { Text("Force Sync") }
+            TextButton(onClick = onForceSync) { Text("Force Sync") }
         }
         syncStatus?.let {
             Text(
@@ -256,15 +354,31 @@ fun WristChordPhoneApp() {
                 color = MaterialTheme.colorScheme.primary
             )
         }
+        Spacer(Modifier.height(8.dp))
+
+        if (savedSongs.isEmpty()) {
+            Text(
+                "No saved songs yet — find one on the Search tab.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+            )
+        }
+
         LazyColumn(modifier = Modifier.weight(1f)) {
             items(savedSongs, key = { it.id }) { song ->
                 ListItem(
+                    modifier = Modifier.clickable { onSongClick(song) },
                     headlineContent = { Text(song.title) },
-                    supportingContent = { Text(song.artist) },
+                    supportingContent = {
+                        val transposeSuffix = when {
+                            song.transposeSemitones > 0 -> " · +${song.transposeSemitones}"
+                            song.transposeSemitones < 0 -> " · ${song.transposeSemitones}"
+                            else -> ""
+                        }
+                        Text("${song.artist}$transposeSuffix")
+                    },
                     trailingContent = {
-                        IconButton(onClick = {
-                            syncToWatch(savedSongs.filterNot { it.id == song.id })
-                        }) {
+                        IconButton(onClick = { onDelete(song) }) {
                             Icon(Icons.Filled.Delete, contentDescription = "Remove")
                         }
                     }

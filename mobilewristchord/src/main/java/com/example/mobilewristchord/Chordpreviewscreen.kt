@@ -281,10 +281,12 @@ fun ChordPreviewScreen(
     loading: Boolean,
     error: String?,
     alreadySaved: Boolean,
+    isEditing: Boolean = false,
+    initialTransposeSemitones: Int = 0,
     onBack: () -> Unit,
     onSave: (transposeSemitones: Int) -> Unit
 ) {
-    var transposeSemitones by remember(tab?.id) { mutableStateOf(0) }
+    var transposeSemitones by remember(tab?.id) { mutableStateOf(initialTransposeSemitones) }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Row(
@@ -295,9 +297,13 @@ fun ChordPreviewScreen(
             TextButton(onClick = onBack) { Text("← Back") }
             Button(
                 onClick = { onSave(transposeSemitones) },
-                enabled = !alreadySaved && tab != null
+                // Editing an already-saved song keeps Save enabled (so a
+                // new transpose value can actually be applied) rather than
+                // disabling it just because the song is already in the
+                // list, which is what alreadySaved alone would otherwise do.
+                enabled = (isEditing || !alreadySaved) && tab != null
             ) {
-                Text(if (alreadySaved) "Saved" else "Save")
+                Text(if (isEditing) "Update" else if (alreadySaved) "Saved" else "Save")
             }
         }
         Spacer(Modifier.height(12.dp))
