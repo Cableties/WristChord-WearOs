@@ -241,25 +241,20 @@ private const val WRAP_WIDTH = 18
 private const val SPEED_MULTIPLIER_MIN = 0.2f
 private const val SPEED_MULTIPLIER_MAX = 3.0f
 private const val SPEED_MULTIPLIER_DEFAULT = 1.0f
-private const val BASE_PIXELS_PER_FRAME = 0.8f // scroll amount per ~16ms frame at 1x
-// Each line's speed scales with its character count relative to the song's
-// average line length — a line half as long as average scrolls at half
-// speed (same time as an average line), a line twice as long scrolls
-// twice as fast. This replaces a coarser "how many rows did this wrap
-// into" proxy, which treated every unwrapped line identically regardless
-// of how short it actually was, making genuinely short lines fly by too
-// fast relative to longer ones. Clamped so a single unusually short/long
-// line doesn't swing speed to an extreme.
-private const val CONTENT_LENGTH_MULTIPLIER_MIN = 0.5f
-private const val CONTENT_LENGTH_MULTIPLIER_MAX = 2.2f
-// Lines with more chord changes than the song's average get slowed down
-// proportionally to how many EXTRA chords they pack in — more physical
-// hand-repositioning while playing deserves more time. Deliberately
-// one-directional: a below-average-density line gets no speedup bonus,
-// only above-average density gets a slowdown penalty.
-private const val CHORD_DENSITY_SLOWDOWN_WEIGHT = 0.15f
-private const val CHORD_ONLY_SLOWDOWN_FACTOR = 0.5f
-private const val CHORD_ONLY_MAX_LETTERS = 2
+private const val BASE_PIXELS_PER_FRAME = 0.8f // scroll amount per ~16ms frame at 1x transition speed
+// Each line pauses in the middle of the screen for chordCount × this many
+// seconds before advancing — a direct, absolute pacing rule rather than a
+// relative heuristic: a 4-chord instrumental line gets 8 seconds, a
+// 1-chord line gets 2, a lyric-only line with no chords doesn't dwell at
+// all. Scaled by speedMultiplier, so speeding up via swipe shortens every
+// line's dwell proportionally rather than only affecting transition speed
+// between lines.
+private const val SECONDS_PER_CHORD_DEFAULT = 2.0f
+// How fast to creep during a line's dwell period, as a fraction of normal
+// transition speed — 0 would be a full stop (looks frozen), 1 would be no
+// slowdown at all. A small fraction keeps visible forward motion so it
+// doesn't look stuck, while still meaningfully lingering on the line.
+private const val DWELL_CREEP_FACTOR = 0.15f
 private val SPEED_NOTCHES = listOf(0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f)
 
 // Window within which consecutive taps count toward a multi-tap gesture.
@@ -398,85 +393,90 @@ fun ChordScreen(tabId: Long, transposeSemitones: Int = 0) {
         }
     }
 
-    data class LineScrollMeta(val charCount: Int, val chordCount: Int, val isChordOnly: Boolean)
+    // Maps each item index to which logical LINE it belongs to (a stable
+    // per-line identifier, shared across however many chunks that line
+    // wrapped into) and how many chords that line has — lineIndex is what
+    // lets the dwell timer below detect "we've moved to a genuinely
+    // different line" rather than just "the item index changed," since a
+    // multi-chunk line's chunks all share the same lineIndex and shouldn't
+    // each restart the dwell clock. lineIndex is -1 for header/spacer/
+    // section-header items, which never dwell at all.
+    data class LineScrollMeta(val lineIndex: Int, val chordCount: Int)
 
-    // Precompute each item's content signals, plus the song-wide averages
-    // needed to normalize them — a line's speed is set relative to what's
-    // "typical" for this specific song, not an arbitrary fixed constant.
-    val scrollCalibration = remember(tab, transposeSemitones) {
+    val itemMetas = remember(tab, transposeSemitones) {
         val metas = mutableListOf<LineScrollMeta>()
-        metas.add(LineScrollMeta(0, 0, false)) // header item — content-neutral, scrolls at plain baseline
-
-        var totalChars = 0
-        var totalChords = 0
-        var realLineCount = 0
+        metas.add(LineScrollMeta(-1, 0)) // header item
+        var lineCounter = 0
 
         for (line in tab?.lines.orEmpty()) {
             val isSectionHeader = line.chords.isEmpty() && SECTION_HEADER_REGEX.matches(line.lyrics)
             val isBlankSpacer = line.lyrics.isBlank() && line.chords.isEmpty()
             when {
-                isBlankSpacer -> metas.add(LineScrollMeta(0, 0, false))
-                isSectionHeader -> metas.add(LineScrollMeta(0, 0, false))
+                isBlankSpacer -> metas.add(LineScrollMeta(-1, 0))
+                isSectionHeader -> metas.add(LineScrollMeta(-1, 0))
                 else -> {
-                    val isChordOnly = line.chords.isNotEmpty() &&
-                            line.lyrics.count { it.isLetter() } <= CHORD_ONLY_MAX_LETTERS
-                    val charCount = line.lyrics.trim().length
                     val chordCount = line.chords.size
-                    totalChars += charCount
-                    totalChords += chordCount
-                    realLineCount++
+                    val thisLineIndex = lineCounter++
 
                     val transposedLine = if (transposeSemitones == 0) line else line.copy(
                         chords = line.chords.map { it.copy(symbol = transposeChordSymbol(it.symbol, transposeSemitones)) }
                     )
                     val (overlay, alignedLyrics) = buildAlignedLine(transposedLine)
                     val chunkCount = chunkLinePair(overlay, alignedLyrics).size
-                    // Content signals apply to the whole line, but a
-                    // multi-chunk (wrapped) line still occupies multiple
-                    // items — every chunk of that line shares the same
-                    // meta so the line's total speed is consistent across
-                    // however many rows it wrapped into.
-                    repeat(chunkCount) { metas.add(LineScrollMeta(charCount, chordCount, isChordOnly)) }
+                    repeat(chunkCount) { metas.add(LineScrollMeta(thisLineIndex, chordCount)) }
                 }
             }
         }
-        val avgChars = if (realLineCount > 0) totalChars.toFloat() / realLineCount else 1f
-        val avgChords = if (realLineCount > 0) totalChords.toFloat() / realLineCount else 0f
-        Triple(metas, avgChars, avgChords)
+        metas
     }
-    val (itemMetas, avgCharsPerLine, avgChordsPerLine) = scrollCalibration
+
+    // Tracks the dwell timer: which line is currently being dwelled on,
+    // and when that dwell started.
+    var dwellLineIndex by remember { mutableStateOf(-2) } // -2 sentinel, never matches a real line or the header's -1
+    var dwellStartTimeMs by remember { mutableStateOf(0L) }
 
     LaunchedEffect(playing) {
         if (!playing) return@LaunchedEffect
         while (playing) {
-            val currentIndex = listState.layoutInfo.visibleItemsInfo.firstOrNull()?.index ?: 0
-            val meta = itemMetas.getOrNull(currentIndex) ?: LineScrollMeta(0, 0, false)
-
-            // Speed scales with this line's character count relative to the
-            // song's average — a short line (fewer characters than
-            // average) slows down instead of flying past at the same
-            // speed as everything else, which was the actual bug: a short
-            // 1-row line and a borderline-almost-wrapping 1-row line used
-            // to get identical treatment despite very different amounts
-            // of actual content.
-            val contentLengthMultiplier = if (meta.charCount > 0 && avgCharsPerLine > 0) {
-                (meta.charCount / avgCharsPerLine).coerceIn(CONTENT_LENGTH_MULTIPLIER_MIN, CONTENT_LENGTH_MULTIPLIER_MAX)
+            // Use whichever item is roughly in the MIDDLE of what's
+            // currently visible, not the topmost one — the watch shows
+            // several lines at once, and calibrating off the top edge
+            // meant a line's speed adjustment only kicked in once it was
+            // already scrolling out of view, well after you'd actually
+            // been reading/playing it in the middle of the screen.
+            val visibleItems = listState.layoutInfo.visibleItemsInfo
+            val currentIndex = if (visibleItems.isNotEmpty()) {
+                visibleItems[visibleItems.size / 2].index
             } else {
-                1f
+                0
+            }
+            val meta = itemMetas.getOrNull(currentIndex) ?: LineScrollMeta(-1, 0)
+
+            // New line reached the middle — start its dwell clock.
+            if (meta.lineIndex != dwellLineIndex) {
+                dwellLineIndex = meta.lineIndex
+                dwellStartTimeMs = System.currentTimeMillis()
             }
 
-            // Chord-dense lines get slowed down further, proportional to
-            // how many chords beyond the song's average they pack in —
-            // more hand-repositioning while playing deserves more time.
-            // One-directional: below-average density gets no speedup.
-            val extraChords = (meta.chordCount - avgChordsPerLine).coerceAtLeast(0f)
-            val chordDensityMultiplier = 1f / (1f + extraChords * CHORD_DENSITY_SLOWDOWN_WEIGHT)
+            // Header/spacer/section-header items (lineIndex -1) never
+            // dwell — only real chord/lyric lines do, and only for as
+            // many chords as they actually have (a lyric-only line with
+            // zero chords doesn't dwell either).
+            val requiredDwellMs = if (meta.lineIndex >= 0 && meta.chordCount > 0) {
+                (meta.chordCount * SECONDS_PER_CHORD_DEFAULT * 1000 / speedMultiplier).toLong()
+            } else {
+                0L
+            }
+            val elapsedDwellMs = System.currentTimeMillis() - dwellStartTimeMs
 
-            val chordOnlyMultiplier = if (meta.isChordOnly) CHORD_ONLY_SLOWDOWN_FACTOR else 1f
-
-            listState.scrollBy(
-                speedMultiplier * BASE_PIXELS_PER_FRAME * contentLengthMultiplier * chordDensityMultiplier * chordOnlyMultiplier
-            )
+            if (elapsedDwellMs < requiredDwellMs) {
+                // Still within this line's required dwell time — creep
+                // slowly rather than fully stopping, so it doesn't look
+                // frozen/stuck. Full speed resumes once dwell is satisfied.
+                listState.scrollBy(speedMultiplier * BASE_PIXELS_PER_FRAME * DWELL_CREEP_FACTOR)
+            } else {
+                listState.scrollBy(speedMultiplier * BASE_PIXELS_PER_FRAME)
+            }
             delay(16)
         }
     }
