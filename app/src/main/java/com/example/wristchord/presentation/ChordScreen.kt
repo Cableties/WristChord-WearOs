@@ -24,6 +24,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -40,6 +41,7 @@ import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
 import com.example.wristchord.presentation.data.ApiClient
 import com.example.wristchord.presentation.data.ChordLine
+import com.example.wristchord.presentation.data.SpeedPreferences
 import com.example.wristchord.presentation.data.TabResponse
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -366,10 +368,13 @@ private fun buildAlignedLine(line: ChordLine): Pair<String, String> {
 
 @Composable
 fun ChordScreen(tabId: Long, transposeSemitones: Int = 0) {
+    val context = LocalContext.current
     var tab by remember { mutableStateOf<TabResponse?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var playing by remember { mutableStateOf(false) }
-    var speedMultiplier by remember { mutableStateOf(SPEED_MULTIPLIER_DEFAULT) }
+    var speedMultiplier by remember(tabId) {
+        mutableStateOf(SpeedPreferences.getSpeed(context, tabId) ?: SPEED_MULTIPLIER_DEFAULT)
+    }
     var rotated by remember { mutableStateOf(false) }
     var showChordSheet by remember { mutableStateOf(false) }
 
@@ -438,18 +443,12 @@ fun ChordScreen(tabId: Long, transposeSemitones: Int = 0) {
     LaunchedEffect(playing) {
         if (!playing) return@LaunchedEffect
         while (playing) {
-            // Use whichever item is roughly in the MIDDLE of what's
-            // currently visible, not the topmost one — the watch shows
-            // several lines at once, and calibrating off the top edge
-            // meant a line's speed adjustment only kicked in once it was
-            // already scrolling out of view, well after you'd actually
-            // been reading/playing it in the middle of the screen.
-            val visibleItems = listState.layoutInfo.visibleItemsInfo
-            val currentIndex = if (visibleItems.isNotEmpty()) {
-                visibleItems[visibleItems.size / 2].index
-            } else {
-                0
-            }
+            // ScalingLazyListState.centerItemIndex is the library's own
+            // built-in tracking of which item is at the center of the
+            // viewport — the whole scaling/fade effect is built around
+            // this same concept, so it's the correct source of truth
+            // rather than approximating it ourselves from visibleItemsInfo.
+            val currentIndex = listState.centerItemIndex
             val meta = itemMetas.getOrNull(currentIndex) ?: LineScrollMeta(-1, 0)
 
             // New line reached the middle — start its dwell clock.
@@ -676,6 +675,7 @@ fun ChordScreen(tabId: Long, transposeSemitones: Int = 0) {
                                                     kotlin.math.abs(it - speedMultiplier)
                                                 } ?: speedMultiplier
                                                 isDraggingSpeed = false
+                                                SpeedPreferences.setSpeed(context, tabId, speedMultiplier)
                                             }
                                             GestureType.VERTICAL_SWIPE_UP -> {
                                                 if (totalDy < -SWIPE_UP_MIN_DISTANCE_PX) {
