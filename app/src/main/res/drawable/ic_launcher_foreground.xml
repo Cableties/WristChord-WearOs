@@ -1,0 +1,31 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Hand/wrist capsule -->
+    <path
+        android:fillColor="#EDE6D6"
+        android:pathData="M41,35 A13,13 0 1 1 67,35 L67,73 A13,13 0 1 1 41,73 Z"/>
+    <!-- Guitar strings wrapping the wrist -->
+    <path
+        android:strokeColor="#E8A33D"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:pathData="M30,44 Q54,48 78,44"/>
+    <path
+        android:strokeColor="#E8A33D"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:pathData="M30,53 Q54,57 78,53"/>
+    <path
+        android:strokeColor="#E8A33D"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:pathData="M30,62 Q54,66 78,62"/>
+    <path
+        android:strokeColor="#E8A33D"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:pathData="M30,71 Q54,75 78,71"/>
+</vector>

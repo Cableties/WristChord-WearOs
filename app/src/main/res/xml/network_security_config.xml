@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+        Cleartext (plain http://) is only allowed to these specific hosts,
+        for local development against your own machine. Everything else
+        the app talks to still requires HTTPS. Once the backend is
+        deployed somewhere with real TLS, delete this whole file and the
+        networkSecurityConfig line in the manifest — https:// doesn't
+        need any of this.
+    -->
+    <domain-config cleartextTrafficPermitted="true">
+        <!-- Wear OS emulator's alias for your host machine -->
+        <domain includeSubdomains="false">10.0.2.2</domain>
+
+        <!--
+            Replace with your PC's actual LAN IP if testing on a
+            physical watch instead of the emulator, e.g.:
+            <domain includeSubdomains="false">192.168.1.42</domain>
+        -->
+    </domain-config>
+</network-security-config>
