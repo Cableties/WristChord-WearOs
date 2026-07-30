@@ -8,5 +8,6 @@ data class SavedSong(
     val id: Long,
     val title: String,
     val artist: String,
-    val transposeSemitones: Int = 0
+    val transposeSemitones: Int = 0,
+    val savedAtEpochMs: Long = 0 // 0 = unknown; used for the "recently added" sort option
 )

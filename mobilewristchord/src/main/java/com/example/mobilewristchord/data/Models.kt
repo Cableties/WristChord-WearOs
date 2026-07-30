@@ -7,7 +7,9 @@ data class SavedSong(
     val id: Long,
     val title: String,
     val artist: String,
-    val transposeSemitones: Int = 0
+    val transposeSemitones: Int = 0,
+    val bpm: Int = 0, // 0 = not set; used to calibrate auto-scroll baseline speed
+    val savedAtEpochMs: Long = 0 // 0 = unknown (e.g. saved before this field existed); set once when first added, preserved across later edits
 )
 
 @JsonClass(generateAdapter = true)

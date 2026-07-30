@@ -202,10 +202,15 @@ fun WristChordPhoneApp() {
                 // draw a title/artist from at all.
                 val title = previewTab?.title ?: currentPreviewItem.title
                 val artist = previewTab?.artist ?: currentPreviewItem.artist
-                val newSong = SavedSong(currentPreviewItem.id, title, artist, transposeSemitones)
                 val updated = if (editingExisting) {
+                    // Preserve the original savedAtEpochMs — editing an
+                    // existing song's transpose isn't "adding" it again, so
+                    // it shouldn't jump to the top of a recency sort.
+                    val existing = savedSongs.find { it.id == currentPreviewItem.id }
+                    val newSong = SavedSong(currentPreviewItem.id, title, artist, transposeSemitones, savedAtEpochMs = existing?.savedAtEpochMs ?: System.currentTimeMillis())
                     savedSongs.map { if (it.id == currentPreviewItem.id) newSong else it }
                 } else {
+                    val newSong = SavedSong(currentPreviewItem.id, title, artist, transposeSemitones, savedAtEpochMs = System.currentTimeMillis())
                     savedSongs + newSong
                 }
                 syncToWatch(updated)
@@ -244,7 +249,7 @@ fun WristChordPhoneApp() {
                     savedSongs = savedSongs,
                     onResultClick = { item -> openPreview(item) },
                     onQuickSave = { item ->
-                        val newSong = SavedSong(item.id, item.title, item.artist)
+                        val newSong = SavedSong(item.id, item.title, item.artist, savedAtEpochMs = System.currentTimeMillis())
                         syncToWatch(savedSongs + newSong)
                     }
                 )
@@ -268,6 +273,18 @@ fun WristChordPhoneApp() {
     }
 }
 
+private enum class SearchSortOption(val label: String) {
+    REVIEWS("Most reviews"),
+    RATING("Highest rated"),
+    TITLE("Title A-Z")
+}
+
+private enum class SearchTypeFilter(val label: String) {
+    ALL("All types"),
+    CHORDS("Chords"),
+    UKULELE("Ukulele Chords")
+}
+
 @Composable
 private fun SearchScreenContent(
     query: String,
@@ -280,6 +297,24 @@ private fun SearchScreenContent(
     onResultClick: (SearchResultItem) -> Unit,
     onQuickSave: (SearchResultItem) -> Unit
 ) {
+    var sortOption by remember { mutableStateOf(SearchSortOption.REVIEWS) }
+    var typeFilter by remember { mutableStateOf(SearchTypeFilter.ALL) }
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    var filterMenuExpanded by remember { mutableStateOf(false) }
+
+    val displayedResults = remember(results, sortOption, typeFilter) {
+        val filtered = when (typeFilter) {
+            SearchTypeFilter.ALL -> results
+            SearchTypeFilter.CHORDS -> results.filter { it.type == "Chords" }
+            SearchTypeFilter.UKULELE -> results.filter { it.type == "Ukulele Chords" }
+        }
+        when (sortOption) {
+            SearchSortOption.REVIEWS -> filtered.sortedByDescending { it.votes }
+            SearchSortOption.RATING -> filtered.sortedByDescending { it.rating }
+            SearchSortOption.TITLE -> filtered.sortedBy { it.title.lowercase() }
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Text("WristChord", style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(16.dp))
@@ -307,14 +342,46 @@ private fun SearchScreenContent(
 
         if (results.isNotEmpty()) {
             Spacer(Modifier.height(16.dp))
-            Text("Results", style = MaterialTheme.typography.titleMedium)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box {
+                    OutlinedButton(onClick = { sortMenuExpanded = true }) {
+                        Text("Sort: ${sortOption.label}")
+                    }
+                    DropdownMenu(expanded = sortMenuExpanded, onDismissRequest = { sortMenuExpanded = false }) {
+                        SearchSortOption.entries.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text(option.label) },
+                                onClick = { sortOption = option; sortMenuExpanded = false }
+                            )
+                        }
+                    }
+                }
+                Box {
+                    OutlinedButton(onClick = { filterMenuExpanded = true }) {
+                        Text("Filter: ${typeFilter.label}")
+                    }
+                    DropdownMenu(expanded = filterMenuExpanded, onDismissRequest = { filterMenuExpanded = false }) {
+                        SearchTypeFilter.entries.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text(option.label) },
+                                onClick = { typeFilter = option; filterMenuExpanded = false }
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Text("Results (${displayedResults.size})", style = MaterialTheme.typography.titleMedium)
             LazyColumn(modifier = Modifier.weight(1f)) {
-                items(results) { item ->
+                items(displayedResults) { item ->
                     val alreadySaved = savedSongs.any { it.id == item.id }
                     ListItem(
                         modifier = Modifier.clickable { onResultClick(item) },
                         headlineContent = { Text(item.title) },
-                        supportingContent = { Text("${item.artist} · ${item.votes} reviews") },
+                        supportingContent = { Text("${item.artist} · ${item.type} · ${item.votes} reviews") },
                         trailingContent = {
                             TextButton(
                                 enabled = !alreadySaved,
@@ -330,6 +397,12 @@ private fun SearchScreenContent(
     }
 }
 
+private enum class SavedSortOption(val label: String) {
+    TITLE("Title A-Z"),
+    ARTIST("Artist A-Z"),
+    RECENT("Recently added")
+}
+
 @Composable
 private fun SavedSongsScreenContent(
     savedSongs: List<SavedSong>,
@@ -338,6 +411,17 @@ private fun SavedSongsScreenContent(
     onSongClick: (SavedSong) -> Unit,
     onDelete: (SavedSong) -> Unit
 ) {
+    var sortOption by remember { mutableStateOf(SavedSortOption.TITLE) }
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+
+    val sortedSongs = remember(savedSongs, sortOption) {
+        when (sortOption) {
+            SavedSortOption.TITLE -> savedSongs.sortedBy { it.title.lowercase() }
+            SavedSortOption.ARTIST -> savedSongs.sortedBy { it.artist.lowercase() }
+            SavedSortOption.RECENT -> savedSongs.sortedByDescending { it.savedAtEpochMs }
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -362,10 +446,25 @@ private fun SavedSongsScreenContent(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
             )
+        } else {
+            Box {
+                OutlinedButton(onClick = { sortMenuExpanded = true }) {
+                    Text("Sort: ${sortOption.label}")
+                }
+                DropdownMenu(expanded = sortMenuExpanded, onDismissRequest = { sortMenuExpanded = false }) {
+                    SavedSortOption.entries.forEach { option ->
+                        DropdownMenuItem(
+                            text = { Text(option.label) },
+                            onClick = { sortOption = option; sortMenuExpanded = false }
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
         }
 
         LazyColumn(modifier = Modifier.weight(1f)) {
-            items(savedSongs, key = { it.id }) { song ->
+            items(sortedSongs, key = { it.id }) { song ->
                 ListItem(
                     modifier = Modifier.clickable { onSongClick(song) },
                     headlineContent = { Text(song.title) },

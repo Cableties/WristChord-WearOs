@@ -48,6 +48,24 @@ fun SavedSongsScreen(
     }
 
     val listState = rememberScalingLazyListState()
+    // Wear doesn't have a natural dropdown-menu component in common use
+    // elsewhere in this app, so this cycles through sort modes on each tap
+    // — same pattern as the speed-preset cycling used earlier in the
+    // project, rather than introducing a new UI pattern for one small
+    // control.
+    var sortMode by remember { mutableStateOf(0) } // 0=Title, 1=Artist, 2=Recently added
+    val sortedSongs = remember(songs, sortMode) {
+        when (sortMode) {
+            1 -> songs.sortedBy { it.artist.lowercase() }
+            2 -> songs.sortedByDescending { it.savedAtEpochMs }
+            else -> songs.sortedBy { it.title.lowercase() }
+        }
+    }
+    val sortLabel = when (sortMode) {
+        1 -> "Sort: Artist"
+        2 -> "Sort: Recent"
+        else -> "Sort: Title"
+    }
 
     ScalingLazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -68,6 +86,16 @@ fun SavedSongsScreen(
                 label = { Text(if (refreshing) "Refreshing…" else "Refresh") },
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
             )
+        }
+
+        if (songs.isNotEmpty()) {
+            item {
+                Button(
+                    onClick = { sortMode = (sortMode + 1) % 3 },
+                    label = { Text(sortLabel) },
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
         }
 
         if (refreshing) {
@@ -91,8 +119,8 @@ fun SavedSongsScreen(
             }
         }
 
-        items(songs.size) { index ->
-            val song = songs[index]
+        items(sortedSongs.size) { index ->
+            val song = sortedSongs[index]
             Button(
                 onClick = { onSongSelected(song.id, song.transposeSemitones) },
                 label = { Text(song.title, maxLines = 1) },
