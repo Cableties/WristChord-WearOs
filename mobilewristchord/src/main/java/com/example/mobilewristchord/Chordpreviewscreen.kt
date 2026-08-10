@@ -1,6 +1,7 @@
 package com.example.mobilewristchord
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -10,6 +11,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -88,17 +92,11 @@ private val CHORD_QUALITY_INTERVALS: Map<String, List<Int>> = mapOf(
 private val UKULELE_OPEN_STRINGS = intArrayOf(7, 0, 4, 9)
 private const val MAX_FRET_SEARCH = 12
 
-private fun ukuleleShapeFor(chordSymbol: String): IntArray? {
-    val mainPart = chordSymbol.split("/")[0]
-    val match = CHORD_ROOT_REGEX.find(mainPart) ?: return null
-    val rootIdx = noteIndex(match.groupValues[1]) ?: return null
-    val intervals = CHORD_QUALITY_INTERVALS[match.groupValues[2]] ?: return null
-    val requiredTones = intervals.map { (rootIdx + it) % 12 }.distinct()
-
+private fun computeLowestFretShape(requiredTones: List<Int>, floor: Int): IntArray {
     val frets = IntArray(4)
     for (s in 0..3) {
         val openNote = UKULELE_OPEN_STRINGS[s]
-        frets[s] = (0..MAX_FRET_SEARCH).first { f -> (openNote + f) % 12 in requiredTones }
+        frets[s] = (floor..(floor + MAX_FRET_SEARCH)).first { f -> (openNote + f) % 12 in requiredTones }
     }
 
     val covered = frets.indices.map { (UKULELE_OPEN_STRINGS[it] + frets[it]) % 12 }.toMutableSet()
@@ -107,7 +105,7 @@ private fun ukuleleShapeFor(chordSymbol: String): IntArray? {
         var bestFret = Int.MAX_VALUE
         for (s in 0..3) {
             val openNote = UKULELE_OPEN_STRINGS[s]
-            val fret = (0..MAX_FRET_SEARCH).firstOrNull { f -> (openNote + f) % 12 == missing } ?: continue
+            val fret = (floor..(floor + MAX_FRET_SEARCH)).firstOrNull { f -> (openNote + f) % 12 == missing } ?: continue
             if (fret < bestFret) {
                 bestFret = fret
                 bestString = s
@@ -122,6 +120,30 @@ private fun ukuleleShapeFor(chordSymbol: String): IntArray? {
     return frets
 }
 
+/**
+ * variant 0 is the low-position search. Each variant above 0 is a
+ * genuinely different, higher-up-the-neck voicing — found by re-running
+ * the search but forced to start above whatever fret the previous
+ * variant's highest string used.
+ */
+private fun ukuleleShapeFor(chordSymbol: String, variant: Int = 0): IntArray? {
+    // Strip trailing "*" — UG's convention for "non-standard voicing, see
+    // the tab's notes," not an actual chord quality. See the watch's
+    // ChordScreen.kt for the full explanation.
+    val cleaned = chordSymbol.trim().trimEnd('*')
+    val mainPart = cleaned.split("/")[0]
+    val match = CHORD_ROOT_REGEX.find(mainPart) ?: return null
+    val rootIdx = noteIndex(match.groupValues[1]) ?: return null
+    val intervals = CHORD_QUALITY_INTERVALS[match.groupValues[2]] ?: return null
+    val requiredTones = intervals.map { (rootIdx + it) % 12 }.distinct()
+
+    var shape = computeLowestFretShape(requiredTones, floor = 0)
+    repeat(variant) {
+        shape = computeLowestFretShape(requiredTones, floor = shape.max() + 1)
+    }
+    return shape
+}
+
 private fun uniqueChordsIn(tab: TabResponse, transposeSemitones: Int): List<String> {
     val seen = LinkedHashSet<String>()
     for (line in tab.lines) {
@@ -132,15 +154,29 @@ private fun uniqueChordsIn(tab: TabResponse, transposeSemitones: Int): List<Stri
     return seen.toList()
 }
 
-/** Same fretboard-diagram approach as the watch — see ChordScreen.kt for the rendering-convention notes. */
+// How many fingering positions to cycle through before wrapping back to
+// the low position.
+private const val MAX_DIAGRAM_VARIANTS = 4
+
+/**
+ * Same fretboard-diagram approach as the watch — see ChordScreen.kt for
+ * the rendering-convention notes. Tappable — cycles through progressively
+ * higher-up-the-neck fingerings each tap, wrapping back to the low
+ * position after MAX_DIAGRAM_VARIANTS steps. Self-contained: each diagram
+ * instance tracks its own variant independently.
+ */
 @Composable
-private fun UkuleleChordDiagram(label: String, modifier: Modifier = Modifier) {
-    val frets = remember(label) { ukuleleShapeFor(label) }
-    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = modifier) {
+fun UkuleleChordDiagram(label: String, modifier: Modifier = Modifier) {
+    var variant by remember(label) { mutableStateOf(0) }
+    val frets = remember(label, variant) { ukuleleShapeFor(label, variant) }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier.clickable { variant = (variant + 1) % MAX_DIAGRAM_VARIANTS }
+    ) {
         Text(label, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
         Spacer(Modifier.height(2.dp))
         if (frets == null) {
-            Box(Modifier.size(width = 48.dp, height = 56.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(width = 48.dp, height = 64.dp), contentAlignment = Alignment.Center) {
                 Text("?", fontSize = 18.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f))
             }
         } else {
@@ -149,34 +185,87 @@ private fun UkuleleChordDiagram(label: String, modifier: Modifier = Modifier) {
             val fretWindow = 4
             val dotColor = MaterialTheme.colorScheme.primary
             val lineColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
-            Canvas(modifier = Modifier.size(width = 48.dp, height = 56.dp)) {
+
+            // Finger numbers only, no barre bar — see the watch's
+            // ChordScreen.kt for the full explanation of why: barre
+            // detection only checked "2+ strings share a fret," not
+            // whether those strings are adjacent, so it could draw a bar
+            // stretching across a string that has nothing to do with it.
+            val fingerForFret = remember(frets) {
+                val map = mutableMapOf<Int, Int>()
+                var nextFinger = 1
+                for (f in frets.filter { it > 0 }.distinct().sorted()) {
+                    map[f] = nextFinger
+                    nextFinger++
+                }
+                map
+            }
+
+            Canvas(modifier = Modifier.size(width = 48.dp, height = 64.dp)) {
+                val openRowHeight = 12f
+                val gridTop = openRowHeight
+                val gridHeight = size.height - openRowHeight
                 val stringGap = size.width / 3f
-                val fretGap = size.height / fretWindow
+                val fretGap = gridHeight / fretWindow
+
+                fun rowFor(fret: Int): Int = if (startFret == 0) {
+                    fret.coerceIn(1, fretWindow)
+                } else {
+                    (fret - startFret + 1).coerceIn(1, fretWindow)
+                }
+
+                for (s in 0..3) {
+                    if (frets[s] == 0) {
+                        val x = s * stringGap
+                        drawCircle(
+                            lineColor, radius = 3.5f, center = Offset(x, openRowHeight / 2f),
+                            style = Stroke(width = 1.5f)
+                        )
+                    }
+                }
+
                 for (s in 0..3) {
                     val x = s * stringGap
-                    drawLine(lineColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 2.5f)
+                    drawLine(lineColor, Offset(x, gridTop), Offset(x, size.height), strokeWidth = 2.5f)
                 }
                 drawLine(
-                    lineColor, Offset(0f, 0f), Offset(size.width, 0f),
+                    lineColor, Offset(0f, gridTop), Offset(size.width, gridTop),
                     strokeWidth = if (startFret == 0) 6f else 2f
                 )
                 for (f in 1..fretWindow) {
-                    val y = f * fretGap
+                    val y = gridTop + f * fretGap
                     drawLine(lineColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
                 }
+
                 for (s in 0..3) {
                     val fret = frets[s]
                     if (fret == 0) continue
                     val x = s * stringGap
-                    val row = (fret - startFret).coerceIn(1, fretWindow)
-                    val y = (row - 0.5f) * fretGap
-                    drawCircle(dotColor, radius = 7f, center = Offset(x, y))
+                    val row = rowFor(fret)
+                    val y = gridTop + (row - 0.5f) * fretGap
+                    drawCircle(dotColor, radius = 8f, center = Offset(x, y))
+                    fingerForFret[fret]?.let { drawCenteredNumber(it, Offset(x, y)) }
                 }
             }
             if (startFret > 0) {
                 Text("${startFret}fr", fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
             }
         }
+    }
+}
+
+/** Draws a small centered white number (a finger number) — uses the native Canvas since Compose's DrawScope has no built-in text primitive. */
+private fun DrawScope.drawCenteredNumber(number: Int, center: Offset) {
+    drawContext.canvas.nativeCanvas.apply {
+        val paint = android.graphics.Paint().apply {
+            color = android.graphics.Color.WHITE
+            textSize = 15f
+            textAlign = android.graphics.Paint.Align.CENTER
+            isFakeBoldText = true
+            isAntiAlias = true
+        }
+        val textY = center.y - (paint.descent() + paint.ascent()) / 2f
+        drawText(number.toString(), center.x, textY, paint)
     }
 }
 
@@ -347,6 +436,11 @@ fun ChordPreviewScreen(
                         )
                     }
                 }
+                Text(
+                    "Tap a chord to see other fingerings",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+                )
                 Spacer(Modifier.height(16.dp))
 
                 LazyColumn(modifier = Modifier.weight(1f)) {

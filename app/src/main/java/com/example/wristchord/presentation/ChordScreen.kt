@@ -2,6 +2,7 @@ package com.example.wristchord.presentation.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
@@ -22,6 +23,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
@@ -121,25 +125,11 @@ private val CHORD_QUALITY_INTERVALS: Map<String, List<Int>> = mapOf(
 private val UKULELE_OPEN_STRINGS = intArrayOf(7, 0, 4, 9)
 private const val MAX_FRET_SEARCH = 12
 
-/**
- * Returns the 4 fret numbers (G, C, E, A string order) for a chord symbol,
- * or null if the chord's quality isn't in the supported set above. Slash
- * chords (e.g. "G/F#") are simplified to just the part before the slash —
- * properly voicing a specific bass note would need a different fretboard
- * search entirely, which felt like more complexity than this feature
- * warranted right now.
- */
-private fun ukuleleShapeFor(chordSymbol: String): IntArray? {
-    val mainPart = chordSymbol.split("/")[0]
-    val match = CHORD_ROOT_REGEX.find(mainPart) ?: return null
-    val rootIdx = noteIndex(match.groupValues[1]) ?: return null
-    val intervals = CHORD_QUALITY_INTERVALS[match.groupValues[2]] ?: return null
-    val requiredTones = intervals.map { (rootIdx + it) % 12 }.distinct()
-
+private fun computeLowestFretShape(requiredTones: List<Int>, floor: Int): IntArray {
     val frets = IntArray(4)
     for (s in 0..3) {
         val openNote = UKULELE_OPEN_STRINGS[s]
-        frets[s] = (0..MAX_FRET_SEARCH).first { f -> (openNote + f) % 12 in requiredTones }
+        frets[s] = (floor..(floor + MAX_FRET_SEARCH)).first { f -> (openNote + f) % 12 in requiredTones }
     }
 
     // Second pass: fix any chord tone that ended up missing entirely
@@ -150,7 +140,7 @@ private fun ukuleleShapeFor(chordSymbol: String): IntArray? {
         var bestFret = Int.MAX_VALUE
         for (s in 0..3) {
             val openNote = UKULELE_OPEN_STRINGS[s]
-            val fret = (0..MAX_FRET_SEARCH).firstOrNull { f -> (openNote + f) % 12 == missing } ?: continue
+            val fret = (floor..(floor + MAX_FRET_SEARCH)).firstOrNull { f -> (openNote + f) % 12 == missing } ?: continue
             if (fret < bestFret) {
                 bestFret = fret
                 bestString = s
@@ -165,6 +155,48 @@ private fun ukuleleShapeFor(chordSymbol: String): IntArray? {
     return frets
 }
 
+/**
+ * Returns the 4 fret numbers (G, C, E, A string order) for a chord symbol,
+ * or null if the chord's quality isn't in the supported set above. Slash
+ * chords (e.g. "G/F#") are simplified to just the part before the slash —
+ * properly voicing a specific bass note would need a different fretboard
+ * search entirely, which felt like more complexity than this feature
+ * warranted right now.
+ *
+ * variant 0 is the low-position search (lowest fret per string, starting
+ * from the open string). variant 1 is a genuinely different alternate
+ * voicing — the search is forced to start above whatever fret the low
+ * version's highest string used, guaranteeing it can't accidentally come
+ * out identical to variant 0.
+ */
+/**
+ * variant 0 is the low-position search (lowest fret per string, starting
+ * from the open string). Each variant above 0 is a genuinely different,
+ * higher-up-the-neck voicing — found by re-running the same search but
+ * forced to start above whatever fret the previous variant's highest
+ * string used, guaranteeing each step is distinct rather than risking a
+ * repeat.
+ */
+private fun ukuleleShapeFor(chordSymbol: String, variant: Int = 0): IntArray? {
+    // Strip trailing "*" — UG's convention for "non-standard voicing, see
+    // the tab's notes," not an actual chord quality. The underlying
+    // harmony is still the plain chord (e.g. "G*" is still just G major),
+    // so without this it would fail to match anything and show as "?"
+    // even though it's a completely ordinary, playable chord.
+    val cleaned = chordSymbol.trim().trimEnd('*')
+    val mainPart = cleaned.split("/")[0]
+    val match = CHORD_ROOT_REGEX.find(mainPart) ?: return null
+    val rootIdx = noteIndex(match.groupValues[1]) ?: return null
+    val intervals = CHORD_QUALITY_INTERVALS[match.groupValues[2]] ?: return null
+    val requiredTones = intervals.map { (rootIdx + it) % 12 }.distinct()
+
+    var shape = computeLowestFretShape(requiredTones, floor = 0)
+    repeat(variant) {
+        shape = computeLowestFretShape(requiredTones, floor = shape.max() + 1)
+    }
+    return shape
+}
+
 /** All unique chord symbols used in the song, in order of first appearance, transposed. */
 private fun uniqueChordsIn(tab: TabResponse, transposeSemitones: Int): List<String> {
     val seen = LinkedHashSet<String>()
@@ -176,6 +208,11 @@ private fun uniqueChordsIn(tab: TabResponse, transposeSemitones: Int): List<Stri
     return seen.toList()
 }
 
+// How many fingering positions to cycle through before wrapping back to
+// the low position — beyond this, frets climb high enough up the neck
+// that further variants stop being practically useful.
+private const val MAX_DIAGRAM_VARIANTS = 4
+
 /**
  * A small fretboard diagram: 4 vertical strings, a window of frets starting
  * wherever the lowest fret in this specific shape falls (so it always shows
@@ -184,15 +221,24 @@ private fun uniqueChordsIn(tab: TabResponse, transposeSemitones: Int): List<Stri
  * ukulele chords essentially never mute a string, so this simpler
  * convention avoids needing an explicit "open" marker that risked being
  * clipped at the very top edge of the diagram.
+ *
+ * Tappable — cycles through progressively higher-up-the-neck fingerings
+ * each tap, wrapping back to the low position after MAX_DIAGRAM_VARIANTS
+ * steps. Self-contained: each diagram instance tracks its own current
+ * variant, so tapping one chord's diagram doesn't affect any other.
  */
 @Composable
 private fun UkuleleChordDiagram(label: String, modifier: Modifier = Modifier) {
-    val frets = remember(label) { ukuleleShapeFor(label) }
-    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = modifier) {
+    var variant by remember(label) { mutableStateOf(0) }
+    val frets = remember(label, variant) { ukuleleShapeFor(label, variant) }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier.clickable { variant = (variant + 1) % MAX_DIAGRAM_VARIANTS }
+    ) {
         Text(label, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
         Spacer(Modifier.height(2.dp))
         if (frets == null) {
-            Box(Modifier.size(width = 40.dp, height = 48.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(width = 40.dp, height = 56.dp), contentAlignment = Alignment.Center) {
                 Text("?", fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f))
             }
         } else {
@@ -201,34 +247,102 @@ private fun UkuleleChordDiagram(label: String, modifier: Modifier = Modifier) {
             val fretWindow = 4
             val dotColor = MaterialTheme.colorScheme.primary
             val lineColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
-            Canvas(modifier = Modifier.size(width = 40.dp, height = 48.dp)) {
+
+            // Finger numbers only, no barre bar: strings sharing the
+            // lowest fretted position get the same finger number (still
+            // useful info — it hints a barre may be possible), but a
+            // connecting bar was drawn purely based on "2+ strings share a
+            // fret," without checking whether those strings are actually
+            // adjacent. A real barre only works pressing a contiguous run
+            // of strings with one finger — G major computes to [0,2,3,2],
+            // where the C and A strings share fret 2 but aren't adjacent
+            // (the E-string sits between them at a different fret), so a
+            // bar drawn between them would incorrectly stretch across a
+            // string it has nothing to do with. Simpler and always
+            // correct: just show every fretted string as its own dot.
+            val fingerForFret = remember(frets) {
+                val map = mutableMapOf<Int, Int>()
+                var nextFinger = 1
+                for (f in frets.filter { it > 0 }.distinct().sorted()) {
+                    map[f] = nextFinger
+                    nextFinger++
+                }
+                map
+            }
+
+            Canvas(modifier = Modifier.size(width = 40.dp, height = 56.dp)) {
+                // Reserve a small band above the fretboard grid for
+                // open-string circles, so they have somewhere to render
+                // without getting clipped at the very top edge.
+                val openRowHeight = 10f
+                val gridTop = openRowHeight
+                val gridHeight = size.height - openRowHeight
                 val stringGap = size.width / 3f
-                val fretGap = size.height / fretWindow
+                val fretGap = gridHeight / fretWindow
+
+                fun rowFor(fret: Int): Int = if (startFret == 0) {
+                    fret.coerceIn(1, fretWindow)
+                } else {
+                    (fret - startFret + 1).coerceIn(1, fretWindow)
+                }
+
+                // Open-string circles
+                for (s in 0..3) {
+                    if (frets[s] == 0) {
+                        val x = s * stringGap
+                        drawCircle(
+                            lineColor, radius = 3f, center = Offset(x, openRowHeight / 2f),
+                            style = Stroke(width = 1.5f)
+                        )
+                    }
+                }
+
+                // Strings
                 for (s in 0..3) {
                     val x = s * stringGap
-                    drawLine(lineColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 2f)
+                    drawLine(lineColor, Offset(x, gridTop), Offset(x, size.height), strokeWidth = 2f)
                 }
+                // Nut (thick) or plain top border (thin, when starting above fret 0)
                 drawLine(
-                    lineColor, Offset(0f, 0f), Offset(size.width, 0f),
+                    lineColor, Offset(0f, gridTop), Offset(size.width, gridTop),
                     strokeWidth = if (startFret == 0) 5f else 1.5f
                 )
+                // Fret lines
                 for (f in 1..fretWindow) {
-                    val y = f * fretGap
+                    val y = gridTop + f * fretGap
                     drawLine(lineColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
                 }
+
+                // Every fretted string as its own dot
                 for (s in 0..3) {
                     val fret = frets[s]
-                    if (fret == 0) continue // open string — no dot, see convention note above
+                    if (fret == 0) continue
                     val x = s * stringGap
-                    val row = (fret - startFret).coerceIn(1, fretWindow)
-                    val y = (row - 0.5f) * fretGap
-                    drawCircle(dotColor, radius = 6f, center = Offset(x, y))
+                    val row = rowFor(fret)
+                    val y = gridTop + (row - 0.5f) * fretGap
+                    drawCircle(dotColor, radius = 7f, center = Offset(x, y))
+                    fingerForFret[fret]?.let { drawCenteredNumber(it, Offset(x, y)) }
                 }
             }
             if (startFret > 0) {
                 Text("${startFret}fr", fontSize = 8.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
             }
         }
+    }
+}
+
+/** Draws a small centered white number (a finger number) at the given point — uses the native Canvas since Compose's DrawScope has no built-in text primitive. */
+private fun DrawScope.drawCenteredNumber(number: Int, center: Offset) {
+    drawContext.canvas.nativeCanvas.apply {
+        val paint = android.graphics.Paint().apply {
+            color = android.graphics.Color.WHITE
+            textSize = 13f
+            textAlign = android.graphics.Paint.Align.CENTER
+            isFakeBoldText = true
+            isAntiAlias = true
+        }
+        val textY = center.y - (paint.descent() + paint.ascent()) / 2f
+        drawText(number.toString(), center.x, textY, paint)
     }
 }
 
@@ -251,7 +365,7 @@ private const val BASE_PIXELS_PER_FRAME = 0.8f // scroll amount per ~16ms frame 
 // all. Scaled by speedMultiplier, so speeding up via swipe shortens every
 // line's dwell proportionally rather than only affecting transition speed
 // between lines.
-private const val SECONDS_PER_CHORD_DEFAULT = 2.0f
+private const val SECONDS_PER_CHORD_DEFAULT = 1.0f
 // How fast to creep during a line's dwell period, as a fraction of normal
 // transition speed — 0 would be a full stop (looks frozen), 1 would be no
 // slowdown at all. A small fraction keeps visible forward motion so it
@@ -443,12 +557,17 @@ fun ChordScreen(tabId: Long, transposeSemitones: Int = 0) {
     LaunchedEffect(playing) {
         if (!playing) return@LaunchedEffect
         while (playing) {
-            // ScalingLazyListState.centerItemIndex is the library's own
-            // built-in tracking of which item is at the center of the
-            // viewport — the whole scaling/fade effect is built around
-            // this same concept, so it's the correct source of truth
-            // rather than approximating it ourselves from visibleItemsInfo.
-            val currentIndex = listState.centerItemIndex
+            // Reverted from ScalingLazyListState.centerItemIndex back to
+            // this manual approximation — despite centerItemIndex being
+            // the library's own "intended" concept of center, it tested
+            // as less accurate in practice than just picking the middle
+            // entry of whatever's actually currently visible.
+            val visibleItems = listState.layoutInfo.visibleItemsInfo
+            val currentIndex = if (visibleItems.isNotEmpty()) {
+                visibleItems[visibleItems.size / 2].index
+            } else {
+                0
+            }
             val meta = itemMetas.getOrNull(currentIndex) ?: LineScrollMeta(-1, 0)
 
             // New line reached the middle — start its dwell clock.

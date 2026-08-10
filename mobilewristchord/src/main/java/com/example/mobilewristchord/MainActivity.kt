@@ -7,11 +7,13 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -50,7 +52,8 @@ private fun extractTabIdOrNull(query: String): Long? {
 
 private enum class PhoneScreen(val label: String) {
     SEARCH("Search"),
-    SAVED("Saved")
+    SAVED("Saved"),
+    CHORDS("Chords")
 }
 
 class MainActivity : ComponentActivity() {
@@ -234,6 +237,12 @@ fun WristChordPhoneApp() {
                     icon = { Icon(Icons.Filled.Favorite, contentDescription = null) },
                     label = { Text(PhoneScreen.SAVED.label) }
                 )
+                NavigationBarItem(
+                    selected = currentScreen == PhoneScreen.CHORDS,
+                    onClick = { currentScreen = PhoneScreen.CHORDS },
+                    icon = { Icon(Icons.Filled.MusicNote, contentDescription = null) },
+                    label = { Text(PhoneScreen.CHORDS.label) }
+                )
             }
         }
     ) { innerPadding ->
@@ -268,6 +277,7 @@ fun WristChordPhoneApp() {
                         syncToWatch(savedSongs.filterNot { it.id == song.id })
                     }
                 )
+                PhoneScreen.CHORDS -> ChordsScreenContent()
             }
         }
     }
@@ -396,6 +406,58 @@ private fun SearchScreenContent(
         }
     }
 }
+
+@Composable
+private fun ChordsScreenContent(
+) {
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        Text("Chord library", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Tap any chord's diagram to cycle through alternate fingerings, moving further up the neck each tap.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+        )
+        Spacer(Modifier.height(16.dp))
+
+        LazyColumn(modifier = Modifier.weight(1f)) {
+            items(ALL_CHORD_ROOTS) { root ->
+                Text(
+                    root,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
+                LazyRow {
+                    items(CHORD_QUALITY_LABELS) { (suffix, _) ->
+                        UkuleleChordDiagram(
+                            label = "$root$suffix",
+                            modifier = Modifier.width(60.dp).padding(horizontal = 4.dp)
+                        )
+                    }
+                }
+                HorizontalDivider(modifier = Modifier.padding(top = 8.dp))
+            }
+        }
+    }
+}
+
+private val ALL_CHORD_ROOTS = listOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+// Every quality ukuleleShapeFor supports, paired with a short display
+// label — kept in one place so the library and any future chord-quality
+// UI stay in sync with what the algorithm actually covers.
+private val CHORD_QUALITY_LABELS = listOf(
+    "" to "Major",
+    "m" to "Minor",
+    "7" to "7th",
+    "m7" to "Min7",
+    "maj7" to "Maj7",
+    "sus4" to "Sus4",
+    "7sus4" to "7Sus4",
+    "sus2" to "Sus2",
+    "add9" to "Add9",
+    "dim" to "Dim"
+)
 
 private enum class SavedSortOption(val label: String) {
     TITLE("Title A-Z"),
